@@ -1,0 +1,43 @@
+services:
+  - type: web
+    name: magicpin-vera-agent
+    runtime: docker
+    plan: starter
+    region: singapore
+    autoDeployTrigger: off
+    healthCheckPath: /v1/healthz
+    envVars:
+      - key: VERA_DB_PATH
+        value: /var/data/vera.db
+      - key: VERA_MAX_ACTIONS_PER_TICK
+        value: "5"
+      - key: VERA_MAX_OUTREACH_PER_MERCHANT_24H
+        value: "3"
+      - key: VERA_ALLOW_URLS
+        value: "false"
+      - key: VERA_ENABLE_TEARDOWN
+        value: "true"
+      - key: VERA_TEAM_NAME
+        value: MD SAHIL HUSSAIN
+      - key: VERA_TEAM_MEMBERS
+        value: MD SAHIL HUSSAIN
+      - key: VERA_CONTACT_EMAIL
+        value: md.sahil.ug23@nsut.ac.in
+      - key: VERA_VERSION
+        value: 1.0.0
+      - key: VERA_LLM_ENABLED
+        value: "true"
+      - key: VERA_LLM_PROVIDER
+        value: gemini
+      - key: VERA_LLM_MODEL
+        value: gemini-3.5-flash-lite
+      - key: VERA_LLM_BASE_URL
+        value: https://generativelanguage.googleapis.com/v1beta
+      - key: VERA_LLM_TIMEOUT_SECONDS
+        value: "10"
+      - key: VERA_LLM_API_KEY
+        sync: false
+    disk:
+      name: vera-state
+      mountPath: /var/data
+      sizeGB: 1
