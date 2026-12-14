@@ -24,7 +24,7 @@ services:
       - key: VERA_CONTACT_EMAIL
         value: md.sahil.ug23@nsut.ac.in
       - key: VERA_VERSION
-        value: 1.0.0
+        value: 2.1.0
       - key: VERA_LLM_ENABLED
         value: "true"
       - key: VERA_LLM_PROVIDER
@@ -34,7 +34,7 @@ services:
       - key: VERA_LLM_BASE_URL
         value: https://generativelanguage.googleapis.com/v1beta
       - key: VERA_LLM_TIMEOUT_SECONDS
-        value: "10"
+        value: "8"
       - key: VERA_LLM_API_KEY
         sync: false
     disk:
