@@ -1,86 +1,127 @@
-# Vera Decision Agent
+# ChatBotVera
 
-A stateful HTTP service for the magicpin AI Challenge. It implements the testing brief's context, tick, reply, health, and metadata contracts, plus the optional teardown hook.
+Vera is a stateful HTTP agent for the magicpin AI Challenge. It uses merchant, customer, category, and trigger context to decide whether an outreach message is useful and authorized. It then handles replies using the conversation history and latest context. The API returns proposed messages and drafts for the caller to deliver or review.
 
-## Design
+## Architecture
 
-The service deliberately separates deterministic policy from language generation:
+```mermaid
+flowchart LR
+    Judge["Evaluator"] -->|Context| API["FastAPI"]
+    API --> State[("SQLite")]
+    Judge -->|Tick| API
+    API --> Tick["Context resolution → Eligibility → Ranking"]
+    State --> Tick
+    Tick --> Compose["Evidence-backed plan and approved copy"]
+    Compose -.-> Gemini["Gemini"]
+    Compose --> Commit["Validate and commit action"]
+    Commit --> State
+    Judge -->|Reply| API
+    API --> Reply["Intent → Current-context answer or draft"]
+    State <--> Reply
+    Reply -.-> Gemini
+```
 
-1. Store the latest version of category, merchant, customer, and trigger context in SQLite.
-2. Resolve current context at tick time.
-3. Apply expiry, consent, opt-out, deduplication, and fatigue checks.
-4. Rank competing signals and select at most one per recipient per tick.
-5. Create a small evidence-backed engagement plan.
-6. Compose through Google Gemini or a deterministic fallback.
-7. Validate the result, store the conversation, and activate semantic suppression.
-8. Handle replies with deterministic stop, auto-reply, commitment, hostility, and off-topic transitions.
+| Component | Responsibility |
+| --- | --- |
+| [API and schemas](app/main.py) | Accepts context, ticks, and replies. Validates payloads and exposes health, metadata, and OpenAPI documentation. |
+| [State store](app/store.py) | Persists context, conversations, recipient preferences, and suppression records. Retries of the same context revision return the original acknowledgment. Older revisions return HTTP 409. |
+| [Decision engine](app/engine.py) | Checks expiry, customer consent, opt-outs, deduplication, and contact limits before ranking candidates by evidence, timing, relevance, and recipient history. Selects at most one action per recipient per tick. |
+| [Evidence and engagement](app/engagement.py) | Builds a plan from the supplied facts and selects an appropriate next step. Customer-facing messages identify the merchant they represent. |
+| [Gemini integration](app/llm.py) | Selects among approved proactive messages and helps classify ambiguous replies. Provider work is bounded. The service uses approved templates or deterministic reply handling when Gemini is unavailable. |
+| [Conversation handling](app/conversation.py) and [drafts](app/actions.py) | Answers supported questions from current context. Handles opt-outs, delayed replies, draft preparation, revisions, and explicit approval. Approval records the draft for review. |
 
-URLs are disabled by default because the supplied package conflicts on URL policy and the API examples classify URLs as a hard failure.
+## Start a local evaluator instance
 
-## Run locally
+Create and activate a Python environment. On macOS or Linux, use `source .venv/bin/activate` for the activation step.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-Copy-Item .env.example .env
-uvicorn app.main:app --host 0.0.0.0 --port 8080 --env-file .env
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8080
 ```
 
-Environment variables are read directly by the process. PowerShell example:
+Open the local [interactive API docs](http://127.0.0.1:8080/docs). For a quick public check, use [health](https://chatbotvera.onrender.com/v1/healthz) or [metadata](https://chatbotvera.onrender.com/v1/metadata). Run the write examples below locally.
 
-```powershell
-$env:VERA_TEAM_NAME = "MD SAHIL HUSSAIN"
-$env:VERA_TEAM_MEMBERS = "MD SAHIL HUSSAIN"
-$env:VERA_CONTACT_EMAIL = "md.sahil.ug23@nsut.ac.in"
-$env:VERA_LLM_ENABLED = "true"
-$env:VERA_LLM_PROVIDER = "gemini"
-$env:VERA_LLM_API_KEY = "..."
-$env:VERA_LLM_MODEL = "gemini-3.5-flash-lite"
-uvicorn app.main:app --host 0.0.0.0 --port 8080
+The local API works without credentials. For Gemini-assisted evaluation, copy [`.env.example`](.env.example) to `.env`, set `VERA_LLM_ENABLED=true` and supply `VERA_LLM_API_KEY` privately. Add `--env-file .env` to the server command. Use `VERA_DB_PATH` to select an isolated SQLite file.
+
+## Run an end-to-end smoke test
+
+Save this snippet as `vera_smoke.py` and run `python vera_smoke.py` in a second terminal. It uses only Python’s standard library and creates unique fixture IDs, so it can be run repeatedly without clearing state.
+
+```python
+import json
+from datetime import datetime, timedelta, timezone
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+BASE_URL = "http://127.0.0.1:8080"
+now = datetime.now(timezone.utc).replace(microsecond=0)
+suffix = uuid4().hex[:8]
+category_id = f"salon-smoke-{suffix}"
+merchant_id = f"merchant-smoke-{suffix}"
+trigger_id = f"trigger-smoke-{suffix}"
+
+
+def api(path, body=None):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    request = Request(BASE_URL + path, data=data, headers={"Content-Type": "application/json"})
+    with urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+
+def push(scope, identifier, payload):
+    result = api("/v1/context", {
+        "scope": scope, "context_id": identifier, "version": 1,
+        "delivered_at": now.isoformat(), "payload": payload,
+    })
+    assert result["accepted"], result
+
+
+assert api("/v1/healthz")["status"] == "ok"
+print("Configured generation:", api("/v1/metadata")["model"])
+
+push("category", category_id, {"slug": category_id})
+push("merchant", merchant_id, {
+    "merchant_id": merchant_id, "category_slug": category_id,
+    "identity": {"name": "Example Salon", "owner_first_name": "Anu", "languages": ["en"]},
+})
+push("trigger", trigger_id, {
+    "id": trigger_id, "scope": "merchant", "merchant_id": merchant_id,
+    "kind": "perf_dip", "urgency": 4, "expires_at": (now + timedelta(days=1)).isoformat(),
+    "payload": {"metric": "calls", "delta_pct": -0.25, "window": "7d"},
+})
+
+tick = {"now": now.isoformat(), "available_triggers": [trigger_id]}
+action, = api("/v1/tick", tick)["actions"]
+assert "25%" in action["body"], action
+print("Outreach:", action["body"])
+assert api("/v1/tick", tick)["actions"] == [], "Repeat tick should be suppressed"
+
+for turn, message in enumerate(("YES", "CONFIRM"), start=1):
+    reply = api("/v1/reply", {
+        "conversation_id": action["conversation_id"], "merchant_id": merchant_id,
+        "from_role": "merchant", "message": message, "turn_number": turn,
+        "received_at": (now + timedelta(seconds=turn)).isoformat(),
+    })
+    assert reply["action"] == "send", reply
+    expected = "CONFIRM" if turn == 1 else "Approved and saved"
+    assert expected in reply["body"], reply
+    print(f"Reply {turn}:", reply["body"])
+
+print("Passed: context ingestion, grounded outreach, repeat suppression, and draft approval.")
 ```
 
-Without an API key, all endpoints remain functional and message generation uses grounded deterministic fallbacks.
+## API and additional checks
 
-## Test
+| Endpoint | What to check |
+| --- | --- |
+| `GET /v1/healthz` | The service returns `status: ok` and context counts. |
+| `GET /v1/metadata` | Inspect configured generation and build provenance. |
+| `POST /v1/context` | Send category, merchant, trigger, and customer context as needed. Repeated context revisions preserve the acknowledgment. |
+| `POST /v1/tick` | Submit trigger IDs and a timestamp. Inspect the selected actions, or an empty array when nothing qualifies. |
+| `POST /v1/reply` | Use the conversation ID from a real tick and an increasing turn number. Replies can return `send`, `wait`, or `end`. |
 
-```powershell
-pytest -q
-```
+Run `python -m pytest -q` for regression tests covering context persistence, grounding, ranking, recipient authorization, and reply handling. The suite uses bundled synthetic fixtures by default. To use the challenge seed files, point `VERA_TEST_DATASET` at the organizer's `dataset` directory before running the suite.
 
-With the local server running, execute a complete seeded scenario:
-
-```powershell
-.\scripts\demo_test.ps1
-```
-
-The tests use the supplied challenge seed records and cover:
-
-- health and metadata schemas;
-- version conflicts and atomic replacement;
-- grounded merchant and customer messages;
-- customer consent and attribution;
-- signal ranking and duplicate suppression;
-- safe handling of placeholder triggers;
-- stop, commitment, auto-reply, and off-topic replay behavior.
-
-## Deployment
-
-Build and run the included container:
-
-```powershell
-docker build -t vera-agent .
-docker run --rm -p 8080:8080 --env-file .env -v vera-data:/app/data vera-agent
-```
-
-Persist `/app/data` so context and conversations survive process restarts during evaluation. Do not expose the SQLite database publicly. The included `render.yaml` uses an always-on paid instance and a persistent disk because free Render services can sleep, which is unsafe for the challenge health checks.
-
-## Contract choices made for ambiguous source material
-
-- The persistent HTTP testing brief takes precedence over the older static JSONL submission description.
-- Same or older context versions return `409 stale_version`, matching the API examples.
-- URLs are rejected by default.
-- The implementation aims for a sub-10-second LLM call even though the outer documented limit is 30 seconds.
-- `available_triggers` are still checked against their `expires_at` value.
-- Case-study facts are never copied unless they exist in the runtime context.
-
+For manual checks, try an expired trigger or a customer trigger without the required consent and expect no outreach. Send `STOP` in an open conversation and expect it to end. The optional `POST /v1/teardown` endpoint clears stored evaluation state. Use it only on a disposable local instance.
